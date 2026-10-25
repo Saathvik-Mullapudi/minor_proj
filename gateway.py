@@ -150,6 +150,7 @@ class QueuedRequest:
     arrival_time: float = field(default_factory=time.perf_counter)
     compress_fp16: bool = True
     link_mbps: float = 20.0
+    force_b1: bool = False
 
 
 async def dispatch_batch(batch: List[QueuedRequest], client: httpx.AsyncClient):
@@ -238,6 +239,11 @@ async def scheduler_loop():
 
         batch: List[QueuedRequest] = [first_req]
         request_queue.task_done()
+
+        if first_req.force_b1:
+            # Baseline Mode: Strict single-request FIFO dispatch (B=1, no batch collation)
+            asyncio.create_task(dispatch_batch(batch, http_client))
+            continue
 
         # Dynamic batch limit from AIMD feedback controller
         current_max_batch = aimd_controller.get_batch_size() if aimd_controller else 8
@@ -348,12 +354,15 @@ async def get_metrics() -> JSONResponse:
 @app.post("/predict", status_code=status.HTTP_200_OK)
 async def predict(
     request: Request,
-    compress_fp16: bool = Query(default=True, description="Enable FP16 intermediate activation quantization"),
+    mode: str = Query(default="proposed", description="'baseline' (FP32, B=1) or 'proposed' (FP16, AIMD)"),
+    compress_fp16: Optional[bool] = Query(default=None, description="Override FP16 compression"),
     link_mbps: float = Query(default=20.0, description="Emulated edge link speed in Mbps"),
 ) -> JSONResponse:
     """
     Ingress client prediction endpoint.
-    Enqueues the request and awaits AIMD batch collation and downstream execution.
+    Supports:
+      - mode='baseline': Uncompressed FP32 activations, static B=1 dispatch (Paper Approach).
+      - mode='proposed': Quantized FP16 activations, dynamic AIMD batching (Our Optimization).
     """
     global request_queue
     if request_queue is None or shutdown_event.is_set():
@@ -361,6 +370,14 @@ async def predict(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Gateway scheduler not accepting requests.",
         )
+
+    # Resolve mode parameters
+    if mode.lower() == "baseline":
+        fp16_flag = False if compress_fp16 is None else compress_fp16
+        force_b1 = True
+    else:
+        fp16_flag = True if compress_fp16 is None else compress_fp16
+        force_b1 = False
 
     # 1. Parse / Deserialize input image tensor
     body = await request.body()
@@ -396,8 +413,9 @@ async def predict(
         event=event,
         response_container=container,
         arrival_time=time.perf_counter(),
-        compress_fp16=compress_fp16,
+        compress_fp16=fp16_flag,
         link_mbps=link_mbps,
+        force_b1=force_b1,
     )
 
     await request_queue.put(queued_item)
